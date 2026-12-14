@@ -1,129 +1,147 @@
+
 import os
 import logging
-import asyncio
-from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 
 import httpx
+from fastapi import FastAPI, Request, HTTPException
 from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
-
-logging.basicConfig(
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    level=logging.INFO
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
 )
-log = logging.getLogger("shakoor-ai")
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 OWNER_ID = int(os.environ["OWNER_ID"])
 MODEL = os.getenv("MODEL", "gemini-2.5-flash")
+WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
+BASE_URL = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
 
-# Conversation history is kept in memory while this service is running.
-history = defaultdict(lambda: deque(maxlen=16))
-SYSTEM_PROMPT = (
-    "You are Shakoor Ibrahim's private, professional AI assistant. "
-    "Reply in the language used by the user, especially Dari Persian. "
-    "Be accurate, practical, respectful, concise, and clear. "
-    "Never claim to have performed actions outside this chat. "
-    "Ask for confirmation before any consequential external action. "
-    "Do not help with unauthorized access, account takeover, or bypassing security."
+bot_app = (
+    Application.builder()
+    .token(BOT_TOKEN)
+    .updater(None)
+    .build()
 )
 
-def is_owner(update: Update) -> bool:
-    return bool(update.effective_user and update.effective_user.id == OWNER_ID)
+history = {}
 
-async def deny(update: Update):
-    if update.effective_message:
-        await update.effective_message.reply_text("این ربات خصوصی است و فقط مالک اجازه استفاده دارد.")
+async def ask_ai(user_id, question):
+    messages = history.get(user_id, [])
+    messages.append({"role": "user", "parts": [{"text": question}]})
+    messages = messages[-12:]
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return await deny(update)
-    await update.message.reply_text(
-        "سلام! من دستیار هوشمند شخصی «شکور ابراهیم» هستم.\n\n"
-        "پیام خود را بفرستید تا کمک کنم.\n"
-        "/help — راهنما\n"
-        "/clear — پاک‌کردن سابقه گفتگوی جاری"
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{MODEL}:generateContent?key={GEMINI_API_KEY}"
     )
 
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return await deny(update)
-    await update.message.reply_text(
-        "راهنمای شکور ابراهیم AI\n\n"
-        "• پرسش و پاسخ هوشمند\n"
-        "• نوشتن و ویرایش متن و نامه\n"
-        "• ترجمه و خلاصه‌سازی\n"
-        "• تحلیل و برنامه‌ریزی\n\n"
-        "فرمان‌ها:\n/start شروع\n/help راهنما\n/clear پاک‌کردن سابقه همین گفتگو"
-    )
-
-async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return await deny(update)
-    history[update.effective_chat.id].clear()
-    await update.message.reply_text("سابقه گفتگوی جاری پاک شد.")
-
-async def ask_gemini(chat_id: int, prompt: str) -> str:
-    turns = list(history[chat_id])
-    contents = []
-    contents.append({"role": "user", "parts": [{"text": SYSTEM_PROMPT}]})
-    contents.extend(turns)
-    contents.append({"role": "user", "parts": [{"text": prompt}]})
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-    params = {"key": GEMINI_API_KEY}
     payload = {
-        "contents": contents,
-        "generationConfig": {"temperature": 0.6, "maxOutputTokens": 2048}
+        "systemInstruction": {
+            "parts": [{"text":
+                "You are Shakoor Ibrahim AI, a helpful personal assistant. "
+                "Reply in the user's language, especially Dari Persian. "
+                "Be accurate, clear, respectful and concise."
+            }]
+        },
+        "contents": messages,
     }
+
     async with httpx.AsyncClient(timeout=90) as client:
-        response = await client.post(url, params=params, json=payload)
+        response = await client.post(url, json=payload)
         response.raise_for_status()
         data = response.json()
 
     answer = data["candidates"][0]["content"]["parts"][0]["text"]
-    history[chat_id].append({"role": "user", "parts": [{"text": prompt}]})
-    history[chat_id].append({"role": "model", "parts": [{"text": answer}]})
+    history[user_id] = messages + [
+        {"role": "model", "parts": [{"text": answer}]}
+    ]
     return answer
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return await deny(update)
-    prompt = (update.message.text or "").strip()
-    if not prompt:
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
         return
-    status = await update.message.reply_text("در حال بررسی پرسش شما…")
+    await update.message.reply_text(
+        "سلام! من شکور ابراهیم AI هستم.\n"
+        "دستیار شخصی شما آماده خدمت است.\n"
+        "هر پرسشی دارید بنویسید."
+    )
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+    await update.message.reply_text(
+        "پیام خود را بنویسید تا پاسخ بدهم.\n"
+        "/clear پاک کردن حافظه گفتگو\n"
+        "/help راهنما"
+    )
+
+async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+    history.pop(OWNER_ID, None)
+    await update.message.reply_text("حافظه این گفتگو پاک شد.")
+
+async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+
+    question = update.message.text
+    await update.message.reply_text("در حال بررسی...")
+
     try:
-        answer = await ask_gemini(update.effective_chat.id, prompt)
-        # Telegram messages have a 4096-character limit.
-        chunks = [answer[i:i+3900] for i in range(0, len(answer), 3900)]
-        await status.edit_text(chunks[0] if chunks else "پاسخی دریافت نشد.")
-        for chunk in chunks[1:]:
-            await update.message.reply_text(chunk)
-    except httpx.HTTPStatusError as exc:
-        log.exception("Gemini HTTP error")
-        await status.edit_text(f"خطا از سرویس هوش مصنوعی (HTTP {exc.response.status_code}). کلید و نام مدل را بررسی کنید.")
+        answer = await ask_ai(OWNER_ID, question)
+        for start_index in range(0, len(answer), 4000):
+            await update.message.reply_text(answer[start_index:start_index + 4000])
     except Exception:
-        log.exception("Unexpected error")
-        await status.edit_text("فعلاً پاسخ دریافت نشد. تنظیمات ربات را بررسی کنید و دوباره تلاش کنید.")
+        log.exception("AI request failed")
+        await update.message.reply_text(
+            "در پاسخ‌گویی مشکل پیش آمد. لطفاً دوباره تلاش کنید."
+        )
 
-async def main():
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("clear", clear_cmd))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    log.info("Shakoor Ibrahim AI is starting")
-    await app.initialize()
-    await app.start()
-    await app.updater.start_polling(drop_pending_updates=True)
-    try:
-        await asyncio.Event().wait()
-    finally:
-        await app.updater.stop()
-        await app.stop()
-        await app.shutdown()
+bot_app.add_handler(CommandHandler("start", start))
+bot_app.add_handler(CommandHandler("help", help_command))
+bot_app.add_handler(CommandHandler("clear", clear))
+bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
 
-if __name__ == "__main__":
-    asyncio.run(main())
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await bot_app.initialize()
+    await bot_app.start()
+    await bot_app.bot.set_webhook(
+        url=f"{BASE_URL}/telegram/{WEBHOOK_SECRET}",
+        secret_token=WEBHOOK_SECRET,
+    )
+    yield
+    await bot_app.bot.delete_webhook()
+    await bot_app.stop()
+    await bot_app.shutdown()
+
+app = FastAPI(lifespan=lifespan)
+
+@app.get("/")
+async def home():
+    return {"status": "Shakoor Ibrahim AI is running"}
+
+@app.post("/telegram/{secret}")
+async def telegram_webhook(secret: str, request: Request):
+    if secret != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403)
+
+    supplied = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token", ""
+    )
+    if supplied != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403)
+
+    data = await request.json()
+    update = Update.de_json(data, bot_app.bot)
+    await bot_app.update_queue.put(update)
+    return {"ok": True}
